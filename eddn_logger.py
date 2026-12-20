@@ -485,23 +485,22 @@ def init_local_file(eddnfile: EDDNFile, eddnname: str):
         logger.info("Loaded %d lines from file %s", linenum, eddnname)
 
 
-def init_local_files(eddndir: str, suffix: str):
+def init_local_files(state: EDDNState, eddndir: str, suffix: str):
     """
     Initialise state from existing EDDN dump files
     """
 
     files = list(os.listdir(eddndir))
 
-    with EDDNState(eddndir) as state:
-        for filename in files:
-            if filename.endswith(suffix):
-                eddnname = os.path.join(eddndir, filename)
-                eventtype = filename[: -len(suffix)]
-                logger.info("Loading events from local file %s", eddnname)
+    for filename in files:
+        if filename.endswith(suffix):
+            eddnname = os.path.join(eddndir, filename)
+            eventtype = filename[: -len(suffix)]
+            logger.info("Loading events from local file %s", eddnname)
 
-                eddnfile = get_eddnfile(eventtype, eddnname, state)
+            eddnfile = get_eddnfile(eventtype, eddnname, state)
 
-                init_local_file(eddnfile, eddnname)
+            init_local_file(eddnfile, eddnname)
 
     return len(files) > 0
 
@@ -577,12 +576,13 @@ def sync_mirror_rsync(
     mirror_dir: str,
     eddndir: str,
     suffix: str,
+    state: EDDNState,
 ):
     """
     Sync from mirror using a tempdir
     """
 
-    with tempfile.TemporaryDirectory() as tmpdir, EDDNState(eddndir) as state:
+    with tempfile.TemporaryDirectory() as tmpdir:
         try:
             command = [
                 "/usr/bin/rsync",
@@ -609,6 +609,7 @@ def sync_mirror_sftp(
     mirror_dir: str,
     eddndir: str,
     suffix: str,
+    state: EDDNState,
 ):
     """
     Sync from mirror using SFTP
@@ -636,20 +637,19 @@ def sync_mirror_sftp(
 
     logger.info("Enumerating files on SFTP host %s", mirror_host)
 
-    with EDDNState(eddndir) as state:
-        for filename in sftp.listdir(mirror_dir):
-            if filename.endswith(suffix):
-                remote_name = os.path.join(mirror_dir, filename)
-                eddnname = os.path.join(eddndir, filename)
-                eventtype = filename[: -len(suffix)]
+    for filename in sftp.listdir(mirror_dir):
+        if filename.endswith(suffix):
+            remote_name = os.path.join(mirror_dir, filename)
+            eddnname = os.path.join(eddndir, filename)
+            eventtype = filename[: -len(suffix)]
 
-                eddnfile = get_eddnfile(eventtype, eddnname, state)
+            eddnfile = get_eddnfile(eventtype, eddnname, state)
 
-                with (
-                    sftp.open(remote_name, "rb") as file,
-                    io.BufferedReader(file, 1048576) as buf,
-                ):
-                    sync_mirror_file(eddnfile, f"remote:{remote_name}", buf)
+            with (
+                sftp.open(remote_name, "rb") as file,
+                io.BufferedReader(file, 1048576) as buf,
+            ):
+                sync_mirror_file(eddnfile, f"remote:{remote_name}", buf)
 
 
 def https_listdir(mirror_url: str, session: requests.Session, suffix: str):
@@ -727,19 +727,24 @@ def sync_mirror_https_file(
         sync_mirror_file(eddnfile, url, buf)
 
 
-def sync_mirror_https(mirror_url: str, eddndir: str, suffix: str) -> dict[str, str]:
+def sync_mirror_https(
+    mirror_url: str,
+    eddndir: str,
+    suffix: str,
+    state: EDDNState,
+) -> dict[str, str]:
     """
     Sync from mirror using HTTPS
     """
 
-    with requests.Session() as session, EDDNState(eddndir) as state:
+    with requests.Session() as session:
         files = https_listdir(mirror_url, session, suffix)
 
         for name, url in files.items():
             sync_mirror_https_file(url, name, eddndir, suffix, state)
 
 
-def sync_mirror_url(mirror_url: str, eddndir: str, suffix: str):
+def sync_mirror_url(mirror_url: str, eddndir: str, suffix: str, state: EDDNState):
     """
     Sync from mirror using a URL
     """
@@ -749,17 +754,48 @@ def sync_mirror_url(mirror_url: str, eddndir: str, suffix: str):
     match parsed.scheme:
         case "rsync+ssh":
             sync_mirror_rsync(
-                parsed.hostname, parsed.username, parsed.path, eddndir, suffix
+                parsed.hostname, parsed.username, parsed.path, eddndir, suffix, state
             )
         case "sftp":
             sync_mirror_sftp(
-                parsed.hostname, parsed.username, parsed.path, eddndir, suffix
+                parsed.hostname, parsed.username, parsed.path, eddndir, suffix, state
             )
         case "https":
-            sync_mirror_https(mirror_url, eddndir, suffix)
+            sync_mirror_https(mirror_url, eddndir, suffix, state)
 
 
-def sync_mirror(opts: ListenerOptions):
+def sync_mirror_files(
+    state: EDDNState, opts: ListenerOptions, suffix: str, is_today: bool
+):
+    """
+    Sync EDDN events from another host
+    """
+
+    if init_local_files(state, opts.eddndir, suffix) or is_today:
+        if opts.mirror_url is not None:
+            sync_mirror_url(opts.mirror_url, opts.eddndir, suffix, state)
+        elif opts.mirror_host is not None and opts.mirror_user is not None:
+            if opts.mirror_rsync:
+                sync_mirror_rsync(
+                    opts.mirror_host,
+                    opts.mirror_user,
+                    opts.mirror_dir,
+                    opts.eddndir,
+                    suffix,
+                    state,
+                )
+            else:
+                sync_mirror_sftp(
+                    opts.mirror_host,
+                    opts.mirror_user,
+                    opts.mirror_dir,
+                    opts.eddndir,
+                    suffix,
+                    state,
+                )
+
+
+def sync_mirror(opts: ListenerOptions, today_state: EDDNState):
     """
     Sync EDDN events from another host
     """
@@ -775,26 +811,11 @@ def sync_mirror(opts: ListenerOptions):
         suffixes = [(f"-{yesterday}.jsonl", False), (f"-{today}.jsonl", True)]
 
     for suffix, is_today in suffixes:
-        if init_local_files(opts.eddndir, suffix) or is_today:
-            if opts.mirror_url is not None:
-                sync_mirror_url(opts.mirror_url, opts.eddndir, suffix)
-            elif opts.mirror_host is not None and opts.mirror_user is not None:
-                if opts.mirror_rsync:
-                    sync_mirror_rsync(
-                        opts.mirror_host,
-                        opts.mirror_user,
-                        opts.mirror_dir,
-                        opts.eddndir,
-                        suffix,
-                    )
-                else:
-                    sync_mirror_sftp(
-                        opts.mirror_host,
-                        opts.mirror_user,
-                        opts.mirror_dir,
-                        opts.eddndir,
-                        suffix,
-                    )
+        if is_today:
+            sync_mirror_files(today_state, opts, suffix, True)
+        else:
+            with EDDNState(opts.eddndir) as state:
+                sync_mirror_files(state, opts, suffix, False)
 
 
 def listen(subscriber: zmq.Socket, timeout: int, state: EDDNState):
@@ -937,9 +958,8 @@ def main_loop(subscriber: zmq.Socket, opts: ListenerOptions):
         logger.info("Connecting to relay %s", opts.relay)
         subscriber.connect(opts.relay)
 
-        sync_mirror(opts)
-
         with EDDNState(opts.eddndir) as state:
+            sync_mirror(opts, state)
             listen(subscriber, opts.timeout, state)
 
     except zmq.ZMQError:
